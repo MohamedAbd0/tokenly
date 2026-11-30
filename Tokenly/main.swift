@@ -4,7 +4,7 @@ import UserNotifications
 // MARK: - Model + parsers
 
 struct Window { let percent: Double; let resetsAt: Date }
-struct Usage { let fiveHour: Window?; let weekly: Window?; let updated: Date }
+struct Usage { let fiveHour: Window?; let weekly: Window?; let updated: Date; var plan: String? = nil }
 
 private func window(_ any: Any?, pct: String) -> Window? {
     guard let o = any as? [String: Any],
@@ -33,7 +33,7 @@ func parseCodex(lines: [String], updated: Date) -> Usage? {
         let f = window(rl["primary"], pct: "used_percent")
         let w = window(rl["secondary"], pct: "used_percent")
         if f == nil && w == nil { continue }
-        return Usage(fiveHour: f, weekly: w, updated: updated)
+        return Usage(fiveHour: f, weekly: w, updated: updated, plan: rl["plan_type"] as? String)
     }
     return nil
 }
@@ -218,7 +218,7 @@ func parseCodexLive(_ data: Data, now: Date) -> Usage? {
         return Window(percent: p, resetsAt: unstarted ? now.addingTimeInterval(-1) : Date(timeIntervalSince1970: r))
     }
     let f = w("primary", sliding: true), wk = w("secondary", sliding: false)
-    return f == nil && wk == nil ? nil : Usage(fiveHour: f, weekly: wk, updated: now)
+    return f == nil && wk == nil ? nil : Usage(fiveHour: f, weekly: wk, updated: now, plan: rl["planType"] as? String)
 }
 
 /// Asks the official Codex CLI for the account's current limits (same data as /status). Uses no quota; Codex handles its own login.
@@ -256,7 +256,7 @@ func readCodexLive(timeout: TimeInterval = 20) -> (Usage?, String) {
     return (u, u == nil ? "unexpected reply" : "")
 }
 
-let agyGroups = [("gemini", "agy · Gemini")]   // (bucket id prefix, title) shown; the CLI also reports "3p" (Claude/GPT), not wanted
+let agyGroups = [("gemini", "agy · Gemini"), ("3p", "agy · Claude/GPT")]   // (bucket id prefix, title)
 
 /// `agy -p /usage --output-format json` reply. Nil for anything else, including a model answering the text as a prompt.
 func parseAgy(_ data: Data, now: Date) -> [String: Usage]? {
@@ -280,18 +280,39 @@ func parseAgy(_ data: Data, now: Date) -> [String: Usage]? {
 /// The official CLI's own /usage command: no tokens used. `--log-file /dev/null` so polling doesn't pile up log files.
 /// `spentQuota` = the CLI treated "/usage" as a prompt, so we must not ask again.
 func readAgyLive(timeout: TimeInterval = 60) -> (usage: [String: Usage]?, note: String, spentQuota: Bool) {
-    guard let bin = findBinary("agy") else { return (nil, "agy not found", false) }
-    let p = cliProcess(bin, ["-p", "/usage", "--output-format", "json", "--print-timeout", "40s", "--log-file", "/dev/null"])
-    let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
-    let done = DispatchSemaphore(value: 0)
-    p.terminationHandler = { _ in done.signal() }
-    do { try p.run() } catch { return (nil, "could not start agy", false) }
-    if done.wait(timeout: .now() + timeout) == .timedOut { p.terminate(); return (nil, "timeout", false) }
-    let data = out.fileHandleForReading.readDataToEndOfFile()   // ponytail: reply is ~2 KB, far below the pipe buffer
+    guard findBinary("agy") != nil else { return (nil, "agy not found", false) }
+    guard let (data, status) = cliOutput("agy", ["-p", "/usage", "--output-format", "json", "--print-timeout", "40s", "--log-file", "/dev/null"], timeout: timeout)
+    else { return (nil, "no reply", false) }
     if let u = parseAgy(data, now: Date()) { return (u, "", false) }
     let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     if (o?["num_turns"] as? Int ?? 0) > 0 { return (nil, "update agy (no /usage)", true) }
-    return (nil, p.terminationStatus == 0 ? "unexpected reply" : "exit \(p.terminationStatus)", false)
+    return (nil, status == 0 ? "unexpected reply" : "exit \(status)", false)
+}
+
+/// Output of a short CLI query; nil if it is missing, cannot start or times out.
+func cliOutput(_ name: String, _ args: [String], timeout: TimeInterval) -> (data: Data, status: Int32)? {
+    guard let bin = findBinary(name) else { return nil }
+    let p = cliProcess(bin, args), out = Pipe()
+    p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+    let done = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in done.signal() }
+    do { try p.run() } catch { return nil }
+    if done.wait(timeout: .now() + timeout) == .timedOut { p.terminate(); return nil }
+    return (out.fileHandleForReading.readDataToEndOfFile(), p.terminationStatus)   // ponytail: replies are a few KB, below the pipe buffer
+}
+
+/// `claude auth status --json`. Only the two plan fields are read; the reply also holds account details we ignore.
+func parseClaudePlan(_ data: Data) -> String? {
+    guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    return [o["planTier"], o["subscriptionType"]].compactMap { $0 as? String }.first { !$0.isEmpty }
+}
+
+func readClaudePlan() -> String? { cliOutput("claude", ["auth", "status", "--json"], timeout: 30).flatMap { parseClaudePlan($0.data) } }
+
+/// "Claude", "max_5x" -> "Claude · Max 5x"
+func title(_ name: String, plan: String?) -> String {
+    guard let p = plan?.replacingOccurrences(of: "_", with: " "), !p.isEmpty else { return name }
+    return "\(name) · \(p.prefix(1).uppercased() + p.dropFirst())"
 }
 
 /// Claude Code's own login token. Read by this app at runtime (macOS asks you to allow it); never logged or stored.
@@ -556,6 +577,17 @@ func selftest() {
     check(ag?["3p"]?.fiveHour.map { $0.percent == 0 && $0.resetsAt < now } == true, "agy: unused sliding window counts as over")
     check(parseAgy(Data(#"{"num_turns":1,"response":"Hello"}"#.utf8), now: now) == nil, "agy: a model reply is not usage")
 
+    // plan names next to the tool name
+    check(parseCodexLive(Data(#"{"id":1,"result":{"rateLimits":{"planType":"plus","primary":{"usedPercent":1,"windowDurationMins":300,"resetsAt":1795015000}}}}"#.utf8), now: now)?.plan == "plus", "codex live plan")
+    check(parseCodex(lines: [ev.replacingOccurrences(of: #""primary""#, with: #""plan_type":"plus","primary""#)], updated: now)?.plan == "plus", "codex session plan")
+    check(parseClaudePlan(Data(#"{"loggedIn":true,"subscriptionType":"max","planTier":"max_5x"}"#.utf8)) == "max_5x", "claude plan: tier first")
+    check(parseClaudePlan(Data(#"{"loggedIn":true,"subscriptionType":"pro"}"#.utf8)) == "pro", "claude plan: subscription type")
+    check(parseClaudePlan(Data(#"{"loggedIn":false}"#.utf8)) == nil, "claude plan: none")
+    check(title("Claude", plan: "max_5x") == "Claude · Max 5x" && title("Codex", plan: "plus") == "Codex · Plus" && title("Codex", plan: nil) == "Codex", "title with plan")
+    // Gemini: when the week is used up agy disables the 5h bucket; that must not trigger auto-start
+    let spent = parseAgy(Data(#"{"num_turns":0,"command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2027-01-01T00:00:00Z"},{"id":"gemini-5h","window":"5h","disabled":true,"remaining_fraction":1}]}]}}}"#.utf8), now: now)?["gemini"]
+    check(spent != nil && spent?.fiveHour == nil && !sp(spent), "no prime: gemini week used up")
+
     // alerts
     check(nextAlert(percent: 70, fired: []) == nil, "alert: below 80")
     check(nextAlert(percent: 85, fired: []) == 80, "alert: 85 -> 80")
@@ -599,9 +631,11 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     lazy var primers = [
         Primer(name: "Claude", tool: "claude", args: ["-p", "ok", "--model", "haiku", "--no-session-persistence", "--tools", "", "--disable-slash-commands"]),
         Primer(name: "Codex", tool: "codex", args: ["exec", "--skip-git-repo-check", "-s", "read-only", "-c", "model_reasoning_effort=low", "ok"]),
+        Primer(name: "Gemini", tool: "agy", args: ["-p", "ok", "--model", "gemini-3.8-flash-low", "--mode", "plan", "--print-timeout", "60s", "--log-file", "/dev/null"]),
     ]
     let footer = TextRow("Refreshed 0s ago")
-    var panels: [String: (five: MeterRow, week: MeterRow, info: TextRow)] = [:]
+    var panels: [String: (head: TextRow, five: MeterRow, week: MeterRow, info: TextRow)] = [:]
+    var claudePlan: String?, planChecked = Date.distantPast
 
     func applicationDidFinishLaunching(_ n: Notification) {
         if Bundle.main.bundleIdentifier != nil {
@@ -619,14 +653,14 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         func addView(_ v: NSView) { let i = NSMenuItem(); i.view = v; menu.addItem(i) }
         let agyTitles = findBinary("agy") == nil ? [] : agyGroups.map { $0.1 }   // dropdown only, hidden without agy
         for name in ["Claude", "Codex"] + agyTitles {
-            let p = (five: MeterRow(label: "5h", base: color5h), week: MeterRow(label: "Week", base: colorWeek), info: TextRow(""))
-            addView(TextRow(name, bold: true)); addView(p.five); addView(p.week); addView(p.info)
+            let p = (head: TextRow(name, bold: true), five: MeterRow(label: "5h", base: color5h), week: MeterRow(label: "Week", base: colorWeek), info: TextRow(""))
+            addView(p.head); addView(p.five); addView(p.week); addView(p.info)
             panels[name] = p
             menu.addItem(.separator())
         }
         addView(footer)
         menu.addItem(.separator())
-        for (i, pr) in primers.enumerated() {
+        for (i, pr) in primers.enumerated() where pr.tool != "agy" || !agyTitles.isEmpty {
             let t = NSMenuItem(title: "Auto-start \(pr.name) window", action: #selector(toggleAuto(_:)), keyEquivalent: "")
             t.target = self; t.tag = i; t.state = pr.enabled ? .on : .off
             menu.addItem(t)
@@ -689,6 +723,20 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         primers[1].maybe(usage: codex, fresh: isCodexLive && now.timeIntervalSince(codex!.updated) < 180, now: now) { [weak self] in
             self?.codexLive.expedite(); soon()
         }
+        if let gemini = panels[agyGroups[0].1] != nil ? agyLive.latest?[agyGroups[0].0] : nil {
+            primers[2].maybe(usage: gemini, fresh: agyLive.note.isEmpty && now.timeIntervalSince(gemini.updated) < 180, now: now) { [weak self] in
+                self?.agyLive.expedite(); soon()
+            }
+        }
+        if now.timeIntervalSince(planChecked) >= 3600 {   // plans rarely change
+            planChecked = now
+            DispatchQueue.global().async {
+                let plan = readClaudePlan()
+                DispatchQueue.main.async { [weak self] in
+                    if let p = plan { self?.claudePlan = p; soon() }
+                }
+            }
+        }
         item.button?.title = ""
         item.button?.image = barImage([seg("C", claude), seg("X", codex)])
 
@@ -704,11 +752,12 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
             guard let p = panels[name] else { continue }
             alerts.update(name, "5h", u?.fiveHour, now: now) { notify("Tokenly", $0, loud: $1) }   // threshold + reset notifications
             alerts.update(name, "week", u?.weekly, now: now) { notify("Tokenly", $0, loud: $1) }
+            p.head.text = title(name, plan: name == "Claude" ? claudePlan : name == "Codex" ? (codexLive.latest?.plan ?? u?.plan) : nil) // agy exposes no plan
             p.five.set(u?.fiveHour, now: now)
             p.week.set(u?.weekly, now: now)
             var info = u.map { "\(source) · updated \(f.string(from: $0.updated))" } ?? "no data yet"
             if !onLive && !note.isEmpty { info += " · live: \(note)" }
-            if let pr = primers.first(where: { $0.name == name }), pr.enabled { info += " · " + pr.status() }
+            if let pr = primers.first(where: { $0.name == (name == agyGroups[0].1 ? "Gemini" : name) }), pr.enabled { info += " · " + pr.status() }
             p.info.text = info
         }
     }
@@ -751,10 +800,11 @@ if let i = CommandLine.arguments.firstIndex(of: "--screenshots"), i + 1 < Comman
         // dropdown
         var rows: [NSView] = []
         let gemini = Usage(fiveHour: win(55, 9_000), weekly: win(34, 6 * 86_400), updated: now)
-        for (name, u) in [("Claude", claude), ("Codex", codex), (agyGroups[0].1, gemini)] {
+        let other = Usage(fiveHour: win(0, -1), weekly: win(0, -1), updated: now)
+        for (name, u) in [("Claude", claude), ("Codex", codex), (agyGroups[0].1, gemini), (agyGroups[1].1, other)] {
             let five = MeterRow(label: "5h", base: color5h), week = MeterRow(label: "Week", base: colorWeek)
             five.set(u.fiveHour, now: now); week.set(u.weekly, now: now)
-            rows += [TextRow(name, bold: true), five, week, TextRow("live · updated \(f.string(from: now))")]
+            rows += [TextRow(title(name, plan: name == "Claude" ? "max" : name == "Codex" ? "plus" : nil), bold: true), five, week, TextRow("live · updated \(f.string(from: now))")]
             rows.append(Backdrop(NSRect(x: 0, y: 0, width: 292, height: 1), fill: NSColor(white: dark ? 1 : 0, alpha: 0.15)))
         }
         rows.append(TextRow("Refreshed 2s ago"))
@@ -776,6 +826,7 @@ if CommandLine.arguments.contains("--print") { // debug: show what the app would
     let x = liveX ?? loadCodex(root: h.appendingPathComponent(".codex/sessions"))
     print("Codex source: \(liveX != nil ? "live" : "sessions (live: \(note))")")
     print("C \(label(c, now: now)) · X \(label(x, now: now))")
+    print("\(title("Claude", plan: readClaudePlan())) | \(title("Codex", plan: x?.plan))")
     let agy = readAgyLive()
     if agy.usage == nil { print("agy: \(agy.note)") }
     for (n, u) in [("Claude", c), ("Codex", x)] + agyGroups.compactMap({ g in agy.usage?[g.0].map { (g.1, Optional($0)) } }) { print(n, row("5h", u?.fiveHour, now: Date()), row("Week", u?.weekly, now: Date())) }

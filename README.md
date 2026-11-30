@@ -19,10 +19,11 @@ A tiny macOS menu-bar app that shows your **Claude Code**, **Codex** and **Antig
 Green is the 5-hour window, purple the weekly one (red from 90 %).
 
 - Two bars each for Claude and Codex in the menu bar (5h + week). The number is the 5h percentage.
-- Antigravity's Gemini quota is in the dropdown only, if `agy` is installed.
+- Antigravity's two quota groups (Gemini, Claude/GPT) are in the dropdown only, if `agy` is installed.
 - Click it for a detail list: percentage and time until reset for each window.
 - Refreshes every 5 seconds. Data older than an hour is dimmed.
 - Notifications at **80 %** and **95 %** for the 5h and the weekly window, and when a window resets.
+- The subscription plan is shown next to Claude and Codex (from `claude auth status` and the Codex limits reply). Antigravity doesn't expose its plan.
 - Optional **auto-start**: when your 5h window has ended and you aren't using it, send one tiny message so the next window starts counting right away (off by default).
 
 > **Unofficial.** Not affiliated with or endorsed by Anthropic or OpenAI. The Claude live source uses an undocumented endpoint that can change or stop working at any time. Use at your own risk.
@@ -59,16 +60,17 @@ rm -rf ~/Applications/Tokenly.app ~/Library/LaunchAgents/local.tokenly.plist
 printf '%s' "$input" | jq -ce 'select(.rate_limits != null) | {ts: (now|floor), rate_limits: .rate_limits}' > ~/.claude/.usage.json.tmp 2>/dev/null && [ -s ~/.claude/.usage.json.tmp ] && mv ~/.claude/.usage.json.tmp ~/.claude/.usage.json
 ```
 
-**Antigravity:** Tokenly runs `agy -p /usage` about once a minute (no tokens used; needs an `agy` version whose print mode supports `/usage`). There is no auto-start for it.
+**Antigravity:** Tokenly runs `agy -p /usage` about once a minute (no tokens used; needs an `agy` version whose print mode supports `/usage`). Auto-start covers its Gemini group only.
 
 The dropdown shows which source is in use (`live`, `CLI` or `sessions`) and the reason if the live source fails.
 
 ## Auto-start
 
-Turn on **Auto-start Claude window** / **Auto-start Codex window** from the menu. When Tokenly positively sees that the 5h window is over, it runs the official CLI once with a one-word message:
+Turn on **Auto-start Claude window** / **Auto-start Codex window** / **Auto-start Gemini window** from the menu. When Tokenly positively sees that the 5h window is over, it runs the official CLI once with a one-word message:
 
 - `claude -p ok --model haiku --no-session-persistence --tools "" …`
 - `codex exec … ok`
+- `agy -p ok --model gemini-3.8-flash-low --mode plan …` (each one adds a conversation to Antigravity's history)
 
 It only trusts live data, skips while the weekly limit is used up, never sends again within 5 hours of a successful start, and retries a failure no sooner than 10 minutes later. Each message uses a small slice of your quota (a Codex message is roughly 12k tokens because of its system prompt). Codex sessions are written to `~/.codex/sessions` so Tokenly can see the new window.
 
