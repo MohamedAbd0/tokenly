@@ -36,17 +36,7 @@ A 5-hour window only starts counting when you send a message. Auto-start sends o
 
 Your window ended at 14:00 and you come back at 17:00:
 
-```mermaid
-gantt
-    dateFormat HH:mm
-    axisFormat %H:%M
-    section Without
-    Waiting, nothing is counting            :done, 14:00, 17:00
-    Window starts when you return           :17:00, 22:00
-    section With auto-start
-    Window already counting while away      :active, 14:00, 19:00
-    Next window, fresh allowance            :active, 19:00, 23:59
-```
+<p><img src="docs/autostart-benefit.svg" width="880" alt="Timeline: without auto-start the window starts when you return at 17:00 and resets at 22:00. With it, the window started at 14:00, resets at 19:00 and a fresh one follows."></p>
 
 | | Without | **With auto-start** |
 |---|---|---|
@@ -55,23 +45,7 @@ gantt
 
 It does not raise your limits, and the weekly limit still applies; it only moves **when** each 5-hour window starts.
 
-### How it works
-
-```mermaid
-flowchart TD
-    A([Tokenly refreshes]) --> B{"Auto-start on, with live data?"}
-    B -- no --> Z([Do nothing])
-    B -- yes --> C{"5h window over?"}
-    C -- no --> Z
-    C -- yes --> D{"Weekly limit left?"}
-    D -- no --> Z
-    D -- yes --> E{"5h since last success and 10 min since last try?"}
-    E -- no --> Z
-    E -- yes --> F["Send one tiny message with the official CLI"]
-    F --> G{"Worked?"}
-    G -- yes --> H(["New window is counting, silent notification"])
-    G -- no --> I(["Audible notification, try again later"])
-```
+<p><img src="docs/autostart-flow.svg" width="880" alt="How it works: 1) the 5h window is over, 2) weekly limit is left, 3) not too soon since the last success or try, 4) one tiny message is sent, 5) the new window is counting. If a check says no, nothing is sent; if the message fails you get an alert."></p>
 
 **Turn it on** from the menu (each one is separate and off by default):
 
