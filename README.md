@@ -106,6 +106,8 @@ printf '%s' "$input" | jq -ce 'select(.rate_limits != null) | {ts: (now|floor), 
 
 The dropdown shows which source is in use (`live`, `CLI` or `sessions`) and the reason if the live source fails.
 
+**Claude shows "—"?** Tokenly uses the login of the Claude Code **CLI / VS Code extension**. The Claude desktop app keeps its own login, which Tokenly can't use. If the dropdown says `live: Claude Code CLI not signed in`, sign in once with `claude auth login`.
+
 ## Privacy and safety
 
 - No telemetry, no accounts. The only network call Tokenly makes itself is the usage request to `api.anthropic.com`, with your own token (Codex and Antigravity limits are fetched by their own CLIs with their own logins). The token is read from the Keychain when needed, kept in memory, and never logged or written to disk.

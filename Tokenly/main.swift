@@ -96,7 +96,7 @@ func barColor(_ p: Double, base: NSColor) -> NSColor { p >= 90 ? .systemRed : ba
 /// One row per tool, stacked: "C ▬▬▬▭▭ 42%" over "X ▬▭▭▭▭ 7%"; dynamic colors follow light/dark menu bar.
 func barImage(_ segs: [BarSeg]) -> NSImage {
     let font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
-    let barW: CGFloat = 40, barH: CGFloat = 5, gap: CGFloat = 4, h: CGFloat = 22
+    let barW: CGFloat = 40, gap: CGFloat = 4, h: CGFloat = 22
     let rowH = h / CGFloat(max(1, segs.count))
     func size(_ s: String) -> CGSize { (s as NSString).size(withAttributes: [.font: font]) }
     let tagW = segs.map { size($0.tag).width }.max() ?? 0
@@ -315,17 +315,25 @@ func title(_ name: String, plan: String?) -> String {
     return "\(name) · \(p.prefix(1).uppercased() + p.dropFirst())"
 }
 
+/// The keychain entry also holds other things (MCP logins), so it can exist without a Claude login in it.
+func parseCredentials(_ data: Data) -> (token: String, expires: Date)? {
+    guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let c = o["claudeAiOauth"] as? [String: Any], let t = c["accessToken"] as? String, !t.isEmpty else { return nil }
+    return (t, (c["expiresAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } ?? .distantFuture)
+}
+
 /// Claude Code's own login token. Read by this app at runtime (macOS asks you to allow it); never logged or stored.
-func readKeychainToken() -> (token: String, expires: Date)? {
+/// On failure the note says why, so the dropdown can tell "sign in" apart from "allow keychain access".
+func readKeychainToken() -> (creds: (token: String, expires: Date)?, note: String) {
     let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
     p.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
     let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
-    do { try p.run() } catch { return nil }
+    do { try p.run() } catch { return (nil, "no keychain access") }
     let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-    guard p.terminationStatus == 0,
-          let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let c = o["claudeAiOauth"] as? [String: Any], let t = c["accessToken"] as? String else { return nil }
-    return (t, (c["expiresAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } ?? .distantFuture)
+    if p.terminationStatus == 44 { return (nil, "Claude Code CLI not signed in") }   // errSecItemNotFound
+    guard p.terminationStatus == 0 else { return (nil, "no keychain access") }
+    guard let c = parseCredentials(data) else { return (nil, "Claude Code CLI not signed in") }
+    return (c, "")
 }
 
 /// Throttled (default 60s) so the 5s UI refresh never hammers the source; `fetch` runs off the main thread.
@@ -369,7 +377,8 @@ final class ClaudeLive: LiveSource<Usage> {
     override func fetch() -> (Usage?, String) {
         var note = "", usage: Usage?
         if self.token == nil || self.expires < Date() {
-            if let k = readKeychainToken() { (self.token, self.expires) = (k.token, k.expires) } else { self.token = nil; note = "no keychain access" }
+            let k = readKeychainToken()
+            if let c = k.creds { (self.token, self.expires) = (c.token, c.expires) } else { self.token = nil; note = k.note }
         }
         if let t = self.token, self.expires > Date() {
             var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!, timeoutInterval: 10)
@@ -384,7 +393,7 @@ final class ClaudeLive: LiveSource<Usage> {
                 sem.signal()
             }.resume()
             sem.wait()
-        } else if note.isEmpty { note = "token expired" }
+        } else if note.isEmpty { note = "CLI login expired" }
         return (usage, note)
     }
 }
@@ -588,6 +597,10 @@ func selftest() {
     let spent = parseAgy(Data(#"{"num_turns":0,"command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2027-01-01T00:00:00Z"},{"id":"gemini-5h","window":"5h","disabled":true,"remaining_fraction":1}]}]}}}"#.utf8), now: now)?["gemini"]
     check(spent != nil && spent?.fiveHour == nil && !sp(spent), "no prime: gemini week used up")
 
+    // Claude Code's saved login: say why it can't be used
+    check(parseCredentials(Data(#"{"claudeAiOauth":{"accessToken":"t","expiresAt":1795000060000}}"#.utf8))?.expires == now.addingTimeInterval(60), "credentials: token + expiry")
+    check(parseCredentials(Data(#"{"mcpOAuth":{"x":{}}}"#.utf8)) == nil, "credentials: entry without a Claude login -> nil")
+
     // alerts
     check(nextAlert(percent: 70, fired: []) == nil, "alert: below 80")
     check(nextAlert(percent: 85, fired: []) == 80, "alert: 85 -> 80")
@@ -706,9 +719,9 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         codexLive.poll { [weak self] in self?.lastRefresh = .distantPast }
         // live wins while current (it sees usage from every device); session files are the offline fallback
         let liveX = codexLive.latest
-        let fromSessions = loadCodex(root: home.appendingPathComponent(".codex/sessions"))
-        let codex = liveX.map { now.timeIntervalSince($0.updated) < 180 } == true ? liveX
-            : [liveX, fromSessions].compactMap { $0 }.max { $0.updated < $1.updated }
+        let liveFresh = liveX.map { now.timeIntervalSince($0.updated) < 180 } == true   // then skip scanning session files every 5s
+        let codex = liveFresh ? liveX
+            : [liveX, loadCodex(root: home.appendingPathComponent(".codex/sessions"))].compactMap { $0 }.max { $0.updated < $1.updated }
         let isCodexLive = codex != nil && codex?.updated == liveX?.updated
 
         func seg(_ tag: String, _ u: Usage?) -> BarSeg {
@@ -730,9 +743,9 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         }
         if now.timeIntervalSince(planChecked) >= 3600 {   // plans rarely change
             planChecked = now
-            DispatchQueue.global().async {
+            DispatchQueue.global().async { [weak self] in
                 let plan = readClaudePlan()
-                DispatchQueue.main.async { [weak self] in
+                DispatchQueue.main.async {
                     if let p = plan { self?.claudePlan = p; soon() }
                 }
             }
@@ -821,7 +834,9 @@ if let i = CommandLine.arguments.firstIndex(of: "--screenshots"), i + 1 < Comman
 }
 if CommandLine.arguments.contains("--print") { // debug: show what the app would display
     let h = FileManager.default.homeDirectoryForCurrentUser, now = Date()
-    let c = (try? Data(contentsOf: h.appendingPathComponent(".claude/.usage.json"))).flatMap(parseClaude)
+    let (liveC, noteC) = ClaudeLive().fetch()
+    let c = liveC ?? (try? Data(contentsOf: h.appendingPathComponent(".claude/.usage.json"))).flatMap(parseClaude)
+    print("Claude source: \(liveC != nil ? "live" : "CLI file (live: \(noteC))")")
     let (liveX, note) = readCodexLive()
     let x = liveX ?? loadCodex(root: h.appendingPathComponent(".codex/sessions"))
     print("Codex source: \(liveX != nil ? "live" : "sessions (live: \(note))")")
