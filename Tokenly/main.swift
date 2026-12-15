@@ -85,9 +85,42 @@ func row(_ name: String, _ w: Window?, now: Date) -> String {
     return "\(name)  \(bar(past ? 0 : w.percent))  \(pctText(w, now: now)) — " + (past ? "reset" : "resets in \(remaining(w.resetsAt, now: now))")
 }
 
+// MARK: - Sign-in needed
+
+let signInNote = "sign in needed"   // a live source's note when its CLI has no login
+/// What the official CLIs print when they have no login.
+func saysSignIn(_ s: String) -> Bool {
+    let t = s.lowercased()
+    return ["sign in", "authentication required", "not logged in"].contains { t.contains($0) }
+}
+
+func barText(_ u: Usage?, needsLogin: Bool, now: Date) -> String { needsLogin ? "login" : label(u, now: now) }
+
+/// The grey line under each tool in the dropdown.
+/// A lost login always shows, even over numbers fetched before it was lost; other notes only when live data is missing.
+func infoText(source: String, updated: String?, note: String, onLive: Bool = false, primer: String?) -> String {
+    if note == signInNote { return "⚠ Sign in needed — use the button below" }
+    var info = updated.map { "\(source) · updated \($0)" } ?? "no data yet"
+    if !onLive && !note.isEmpty { info += " · live: \(note)" }
+    if let p = primer { info += " · " + p }
+    return info
+}
+
+/// (CLI, button title, its own login command). The button runs the command in Terminal; the sign-in itself is the user's.
+let logins: [(tool: String, title: String, args: [String])] = [
+    ("claude", "Sign in to Claude Code…", ["auth", "login"]),
+    ("codex", "Sign in to Codex…", ["login"]),
+    ("agy", "Sign in to Antigravity…", ["login"]),
+]
+
+func loginScript(bin: URL, args: [String]) -> String {
+    func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: #"'\''"#) + "'" }
+    return "#!/bin/zsh\nexport PATH=\(q(bin.deletingLastPathComponent().path)):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\n\(q(bin.path)) \(args.joined(separator: " "))\n"
+}
+
 // MARK: - Menu-bar progress image
 
-struct BarSeg { let tag: String; let percent: Double?; let weekly: Double?; let text: String; let stale: Bool }
+struct BarSeg { let tag: String; let percent: Double?; let weekly: Double?; let text: String; let stale: Bool; var warn = false }
 
 let color5h = NSColor.systemGreen, colorWeek = NSColor.systemPurple
 /// Fixed color per window; red once a window is nearly used up (>= 90%).
@@ -100,14 +133,13 @@ func barImage(_ segs: [BarSeg]) -> NSImage {
     let rowH = h / CGFloat(max(1, segs.count))
     func size(_ s: String) -> CGSize { (s as NSString).size(withAttributes: [.font: font]) }
     let tagW = segs.map { size($0.tag).width }.max() ?? 0
-    let textW = size("100%").width // fixed column so bars line up
+    let textW = max(size("100%").width, size("login").width) // fixed column so bars line up
     let total = tagW + gap + barW + gap + textW
     return NSImage(size: NSSize(width: ceil(total), height: h), flipped: false) { _ in
         for (i, s) in segs.enumerated() {
             let y0 = h - CGFloat(i + 1) * rowH, alpha: CGFloat = s.stale ? 0.5 : 1
-            func text(_ t: String, at x: CGFloat) {
-                (t as NSString).draw(at: NSPoint(x: x, y: y0 + (rowH - size(t).height) / 2),
-                    withAttributes: [.font: font, .foregroundColor: NSColor.labelColor.withAlphaComponent(alpha)])
+            func text(_ t: String, at x: CGFloat, color: NSColor = NSColor.labelColor.withAlphaComponent(alpha)) {
+                (t as NSString).draw(at: NSPoint(x: x, y: y0 + (rowH - size(t).height) / 2), withAttributes: [.font: font, .foregroundColor: color])
             }
             text(s.tag, at: 0)
             // two thin bars per row: 5h on top, week below
@@ -123,7 +155,7 @@ func barImage(_ segs: [BarSeg]) -> NSImage {
             }
             drawBar(s.percent, base: color5h, y: y0 + rowH / 2 + 0.5, height: 4)
             drawBar(s.weekly, base: colorWeek, y: y0 + rowH / 2 - 4, height: 3.5)
-            text(s.text, at: tagW + gap + barW + gap)
+            if s.warn { text(s.text, at: tagW + gap + barW + gap, color: .systemOrange) } else { text(s.text, at: tagW + gap + barW + gap) }
         }
         return true
     }
@@ -170,6 +202,7 @@ final class MeterRow: NSView {
 /// Plain text line as a view so it can be updated while the menu is open.
 final class TextRow: NSView {
     var text: String { didSet { needsDisplay = true } }
+    var warn = false { didSet { needsDisplay = true } }
     let bold: Bool
     init(_ text: String, bold: Bool = false) {
         self.text = text; self.bold = bold
@@ -179,7 +212,7 @@ final class TextRow: NSView {
     override func draw(_ r: NSRect) {
         let a: [NSAttributedString.Key: Any] = [
             .font: bold ? NSFont.boldSystemFont(ofSize: 13) : NSFont.systemFont(ofSize: 11),
-            .foregroundColor: bold ? NSColor.labelColor : NSColor.secondaryLabelColor]
+            .foregroundColor: warn ? NSColor.systemOrange : bold ? NSColor.labelColor : NSColor.secondaryLabelColor]
         let h = (text as NSString).size(withAttributes: a).height
         (text as NSString).draw(at: NSPoint(x: 14, y: (bounds.height - h) / 2), withAttributes: a)
     }
@@ -277,28 +310,37 @@ func parseAgy(_ data: Data, now: Date) -> [String: Usage]? {
     return result.isEmpty ? nil : result
 }
 
-/// The official CLI's own /usage command: no tokens used. `--log-file /dev/null` so polling doesn't pile up log files.
-/// `spentQuota` = the CLI treated "/usage" as a prompt, so we must not ask again.
-func readAgyLive(timeout: TimeInterval = 60) -> (usage: [String: Usage]?, note: String, spentQuota: Bool) {
+/// The official CLI's own usage commands: no tokens used. `--log-file /dev/null` so polling doesn't pile up log files.
+/// `spentQuota` = the CLI treated the text as a prompt, so we must not ask again.
+func readAgyLive(timeout: TimeInterval = 70) -> (usage: [String: Usage]?, note: String, spentQuota: Bool) {
     guard findBinary("agy") != nil else { return (nil, "agy not found", false) }
-    guard let (data, status) = cliOutput("agy", ["-p", "/usage", "--output-format", "json", "--print-timeout", "40s", "--log-file", "/dev/null"], timeout: timeout)
+    func spent(_ data: Data) -> Bool { ((try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["num_turns"] as? Int ?? 0) > 0 }
+    // `agy usage` answers within a second when signed out; print mode would wait a minute for a browser login.
+    if let r = cliOutput("agy", ["--log-file", "/dev/null", "usage", "--json"], timeout: 20) {
+        if let u = parseAgy(r.data, now: Date()) { return (u, "", false) }
+        if spent(r.data) { return (nil, "update agy (no /usage)", true) }
+        if r.status != 0, saysSignIn(r.err) { return (nil, signInNote, false) }
+    }
+    // older agy, or a reply shape we don't know: the print-mode slash command
+    guard let r = cliOutput("agy", ["-p", "/usage", "--output-format", "json", "--print-timeout", "40s", "--log-file", "/dev/null"], timeout: timeout)
     else { return (nil, "no reply", false) }
-    if let u = parseAgy(data, now: Date()) { return (u, "", false) }
-    let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    if (o?["num_turns"] as? Int ?? 0) > 0 { return (nil, "update agy (no /usage)", true) }
-    return (nil, status == 0 ? "unexpected reply" : "exit \(status)", false)
+    if let u = parseAgy(r.data, now: Date()) { return (u, "", false) }
+    if spent(r.data) { return (nil, "update agy (no /usage)", true) }
+    if saysSignIn(r.err) { return (nil, signInNote, false) }
+    return (nil, r.status == 0 ? "unexpected reply" : "exit \(r.status)", false)
 }
 
 /// Output of a short CLI query; nil if it is missing, cannot start or times out.
-func cliOutput(_ name: String, _ args: [String], timeout: TimeInterval) -> (data: Data, status: Int32)? {
+func cliOutput(_ name: String, _ args: [String], timeout: TimeInterval) -> (data: Data, err: String, status: Int32)? {
     guard let bin = findBinary(name) else { return nil }
-    let p = cliProcess(bin, args), out = Pipe()
-    p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+    let p = cliProcess(bin, args), out = Pipe(), err = Pipe()
+    p.standardOutput = out; p.standardError = err; p.standardInput = FileHandle.nullDevice
     let done = DispatchSemaphore(value: 0)
     p.terminationHandler = { _ in done.signal() }
     do { try p.run() } catch { return nil }
     if done.wait(timeout: .now() + timeout) == .timedOut { p.terminate(); return nil }
-    return (out.fileHandleForReading.readDataToEndOfFile(), p.terminationStatus)   // ponytail: replies are a few KB, below the pipe buffer
+    // ponytail: replies are a few KB, below the pipe buffer
+    return (out.fileHandleForReading.readDataToEndOfFile(), String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), p.terminationStatus)
 }
 
 /// `claude auth status --json`. Only the two plan fields are read; the reply also holds account details we ignore.
@@ -330,9 +372,9 @@ func readKeychainToken() -> (creds: (token: String, expires: Date)?, note: Strin
     let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
     do { try p.run() } catch { return (nil, "no keychain access") }
     let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-    if p.terminationStatus == 44 { return (nil, "Claude Code CLI not signed in") }   // errSecItemNotFound
+    if p.terminationStatus == 44 { return (nil, signInNote) }   // errSecItemNotFound
     guard p.terminationStatus == 0 else { return (nil, "no keychain access") }
-    guard let c = parseCredentials(data) else { return (nil, "Claude Code CLI not signed in") }
+    guard let c = parseCredentials(data) else { return (nil, signInNote) }
     return (c, "")
 }
 
@@ -369,7 +411,11 @@ final class AgyLive: LiveSource<[String: Usage]> {
 }
 
 final class CodexLive: LiveSource<Usage> {
-    override func fetch() -> (Usage?, String) { readCodexLive() }
+    override func fetch() -> (Usage?, String) {
+        let (u, note) = readCodexLive()
+        if u == nil, let r = cliOutput("codex", ["login", "status"], timeout: 15), r.status != 0 { return (nil, signInNote) }
+        return (u, note)
+    }
 }
 
 final class ClaudeLive: LiveSource<Usage> {
@@ -402,8 +448,10 @@ final class ClaudeLive: LiveSource<Usage> {
 
 /// Prime only when we positively know the 5h window is over: data present + fresh, window gone or past its reset,
 /// not within 5h of our last successful prime (that window cannot have ended), not within 10 min of the last attempt.
-func shouldPrime(enabled: Bool, usage: Usage?, fresh: Bool, now: Date, lastSuccess: Date, lastAttempt: Date, running: Bool) -> Bool {
+/// `needsFive`: for a source that always lists its windows (agy), a missing 5h window means the account has none to start.
+func shouldPrime(enabled: Bool, usage: Usage?, fresh: Bool, now: Date, lastSuccess: Date, lastAttempt: Date, running: Bool, needsFive: Bool = false) -> Bool {
     guard enabled, !running, fresh, let u = usage else { return false }
+    if needsFive && u.fiveHour == nil { return false }
     if let w = u.fiveHour, w.resetsAt >= now { return false }
     if let w = u.weekly, w.percent >= 100, w.resetsAt >= now { return false } // the message would only fail
     return now.timeIntervalSince(lastSuccess) >= 5 * 3600 && now.timeIntervalSince(lastAttempt) >= 600
@@ -438,7 +486,14 @@ func runCLI(_ name: String, _ args: [String], timeout: TimeInterval = 120) -> St
     return p.terminationStatus == 0 ? nil : "exit \(p.terminationStatus)"
 }
 
+/// `agy models` lists "id<TAB>title" lines. Model names change between releases, so pick at run time.
+func cheapestAgyModel(_ listing: String) -> String? {
+    listing.split(separator: "\n").compactMap { $0.split(separator: "\t").first.map(String.init) }
+        .first { $0.hasSuffix("-low") && !$0.contains(" ") }   // ponytail: first "-low" id; rank tiers if agy ever lists several families
+}
+
 final class Primer {
+    var needsFive = false, extraArgs: () -> [String] = { [] }   // extraArgs runs off the main thread, just before the message
     let name: String, tool: String, args: [String]
     var lastAttempt = Date.distantPast, running = false, failure = ""
     var onEvent: ((String, Bool) -> Void)?   // (message, loud)
@@ -450,10 +505,10 @@ final class Primer {
     var lastSuccess: Date { Date(timeIntervalSince1970: UserDefaults.standard.double(forKey: "primed" + name)) } // persisted: survives restarts
 
     func maybe(usage: Usage?, fresh: Bool, now: Date, done: @escaping () -> Void) {
-        guard shouldPrime(enabled: enabled, usage: usage, fresh: fresh, now: now, lastSuccess: lastSuccess, lastAttempt: lastAttempt, running: running) else { return }
+        guard shouldPrime(enabled: enabled, usage: usage, fresh: fresh, now: now, lastSuccess: lastSuccess, lastAttempt: lastAttempt, running: running, needsFive: needsFive) else { return }
         running = true; lastAttempt = now
         DispatchQueue.global().async {
-            let err = runCLI(self.tool, self.args)
+            let err = runCLI(self.tool, self.args + self.extraArgs())
             DispatchQueue.main.async {
                 self.running = false
                 if let e = err {
@@ -601,6 +656,24 @@ func selftest() {
     check(parseCredentials(Data(#"{"claudeAiOauth":{"accessToken":"t","expiresAt":1795000060000}}"#.utf8))?.expires == now.addingTimeInterval(60), "credentials: token + expiry")
     check(parseCredentials(Data(#"{"mcpOAuth":{"x":{}}}"#.utf8)) == nil, "credentials: entry without a Claude login -> nil")
 
+    // sign-in needed: detect it, show it, offer a button
+    check(saysSignIn("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in."), "sign-in: agy usage")
+    check(saysSignIn("Authentication required. Please visit the URL to log in:") && saysSignIn("Not logged in"), "sign-in: agy print mode, codex")
+    check(!saysSignIn("Logged in using ChatGPT") && !saysSignIn(""), "sign-in: signed in / empty")
+    check(barText(nil, needsLogin: true, now: now) == "login" && barText(a, needsLogin: false, now: now) == "6%", "menu bar says login")
+    check(infoText(source: "live", updated: nil, note: signInNote, primer: nil) == "⚠ Sign in needed — use the button below", "info row: sign in")
+    check(infoText(source: "live", updated: "10:00", note: signInNote, onLive: true, primer: nil).hasPrefix("⚠ Sign in needed"), "info row: login lost while old numbers are still shown")
+    check(infoText(source: "live", updated: "10:00", note: "timeout", onLive: true, primer: nil) == "live · updated 10:00", "info row: live data hides a stale note")
+    check(infoText(source: "sessions", updated: "10:00", note: "timeout", primer: "primed 09:00") == "sessions · updated 10:00 · live: timeout · primed 09:00", "info row: normal")
+    check(loginScript(bin: URL(fileURLWithPath: "/x y/bin/claude"), args: ["auth", "login"]).contains(#"'/x y/bin/claude' auth login"#), "login script quotes the path")
+
+    // Gemini: an account with only a weekly limit has no 5h window to start; and model names change
+    let weeklyOnly = parseAgy(Data(#"{"num_turns":0,"command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"2027-01-01T00:00:00Z"}]}]}}}"#.utf8), now: now)?["gemini"]
+    check(weeklyOnly != nil && !shouldPrime(enabled: true, usage: weeklyOnly, fresh: true, now: now, lastSuccess: long, lastAttempt: long, running: false, needsFive: true), "no prime: gemini has no 5h window")
+    check(shouldPrime(enabled: true, usage: ag?["3p"], fresh: true, now: now, lastSuccess: long, lastAttempt: long, running: false, needsFive: true), "prime: unused 5h window that exists")
+    check(cheapestAgyModel("Fetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n") == "gemini-4-hydrogen-low", "agy: cheapest model from the list")
+    check(cheapestAgyModel("Error: please sign in") == nil, "agy: no model list -> CLI default")
+
     // alerts
     check(nextAlert(percent: 70, fired: []) == nil, "alert: below 80")
     check(nextAlert(percent: 85, fired: []) == 80, "alert: 85 -> 80")
@@ -644,11 +717,21 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     lazy var primers = [
         Primer(name: "Claude", tool: "claude", args: ["-p", "ok", "--model", "haiku", "--no-session-persistence", "--tools", "", "--disable-slash-commands"]),
         Primer(name: "Codex", tool: "codex", args: ["exec", "--skip-git-repo-check", "-s", "read-only", "-c", "model_reasoning_effort=low", "ok"]),
-        Primer(name: "Gemini", tool: "agy", args: ["-p", "ok", "--model", "gemini-3.8-flash-low", "--mode", "plan", "--print-timeout", "60s", "--log-file", "/dev/null"]),
+        {
+            let p = Primer(name: "Gemini", tool: "agy", args: ["-p", "ok", "--mode", "plan", "--print-timeout", "60s", "--log-file", "/dev/null"])
+            p.needsFive = true
+            p.extraArgs = {   // cheapest model on offer; none found -> the CLI's default
+                let list = cliOutput("agy", ["--log-file", "/dev/null", "models"], timeout: 30).map { String(decoding: $0.data, as: UTF8.self) } ?? ""
+                return cheapestAgyModel(list).map { ["--model", $0] } ?? []
+            }
+            return p
+        }(),
     ]
     let footer = TextRow("Refreshed 0s ago")
     var panels: [String: (head: TextRow, five: MeterRow, week: MeterRow, info: TextRow)] = [:]
     var claudePlan: String?, planChecked = Date.distantPast
+    var loginItems: [String: NSMenuItem] = [:], loginAlerted: Set<String> = [], hurryUntil = Date.distantPast
+    func tool(_ panel: String) -> String { panel == "Claude" ? "claude" : panel == "Codex" ? "codex" : "agy" }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         if Bundle.main.bundleIdentifier != nil {
@@ -665,10 +748,17 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         let menu = NSMenu()
         func addView(_ v: NSView) { let i = NSMenuItem(); i.view = v; menu.addItem(i) }
         let agyTitles = findBinary("agy") == nil ? [] : agyGroups.map { $0.1 }   // dropdown only, hidden without agy
-        for name in ["Claude", "Codex"] + agyTitles {
+        let names = ["Claude", "Codex"] + agyTitles
+        for (n, name) in names.enumerated() {
             let p = (head: TextRow(name, bold: true), five: MeterRow(label: "5h", base: color5h), week: MeterRow(label: "Week", base: colorWeek), info: TextRow(""))
             addView(p.head); addView(p.five); addView(p.week); addView(p.info)
             panels[name] = p
+            // one hidden "Sign in" button per CLI, under its last panel; shown only while that CLI has no login
+            if n + 1 == names.count || tool(names[n + 1]) != tool(name), let i = logins.firstIndex(where: { $0.tool == tool(name) }) {
+                let b = NSMenuItem(title: logins[i].title, action: #selector(signIn(_:)), keyEquivalent: "")
+                b.target = self; b.tag = i; b.isHidden = true
+                menu.addItem(b); loginItems[logins[i].tool] = b
+            }
             menu.addItem(.separator())
         }
         addView(footer)
@@ -697,6 +787,17 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,
                                 withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) { done([.banner, .sound]) }
 
+    /// Opens Terminal on the CLI's own login command, then polls faster for a few minutes so the bars come back quickly.
+    @objc func signIn(_ s: NSMenuItem) {
+        let l = logins[s.tag]
+        guard let bin = findBinary(l.tool) else { return }
+        let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tokenly-sign-in-\(l.tool).command")
+        try? loginScript(bin: bin, args: l.args).write(to: file, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        NSWorkspace.shared.open(file)
+        hurryUntil = Date().addingTimeInterval(300)
+    }
+
     @objc func toggleAuto(_ s: NSMenuItem) {
         primers[s.tag].enabled.toggle()
         s.state = primers[s.tag].enabled ? .on : .off
@@ -712,11 +813,12 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         let now = Date()
         lastRefresh = now
         footer.text = "Refreshed 0s ago"
-        live.poll { [weak self] in self?.lastRefresh = .distantPast } // new data -> refresh on next tick
+        let every: TimeInterval = now < hurryUntil ? 15 : 60   // faster right after a Sign in click
+        live.poll(every: every) { [weak self] in self?.lastRefresh = .distantPast } // new data -> refresh on next tick
         let fromFile = (try? Data(contentsOf: home.appendingPathComponent(".claude/.usage.json"))).flatMap(parseClaude)
         let claude = [live.latest, fromFile].compactMap { $0 }.max { $0.updated < $1.updated } // freshest source wins
         let isLive = claude != nil && claude?.updated == live.latest?.updated
-        codexLive.poll { [weak self] in self?.lastRefresh = .distantPast }
+        codexLive.poll(every: every) { [weak self] in self?.lastRefresh = .distantPast }
         // live wins while current (it sees usage from every device); session files are the offline fallback
         let liveX = codexLive.latest
         let liveFresh = liveX.map { now.timeIntervalSince($0.updated) < 180 } == true   // then skip scanning session files every 5s
@@ -724,10 +826,10 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
             : [liveX, loadCodex(root: home.appendingPathComponent(".codex/sessions"))].compactMap { $0 }.max { $0.updated < $1.updated }
         let isCodexLive = codex != nil && codex?.updated == liveX?.updated
 
-        func seg(_ tag: String, _ u: Usage?) -> BarSeg {
+        func seg(_ tag: String, _ u: Usage?, _ needsLogin: Bool) -> BarSeg {
             let stale = u.map { now.timeIntervalSince($0.updated) > staleAfter } ?? true
             func p(_ w: Window?) -> Double? { w.map { $0.resetsAt < now ? 0 : $0.percent } }
-            return BarSeg(tag: tag, percent: p(u?.fiveHour), weekly: p(u?.weekly), text: label(u, now: now), stale: stale)
+            return BarSeg(tag: tag, percent: p(u?.fiveHour), weekly: p(u?.weekly), text: barText(u, needsLogin: needsLogin, now: now), stale: stale, warn: needsLogin)
         }
         let soon: () -> Void = { [weak self] in self?.lastRefresh = .distantPast }
         primers[0].maybe(usage: claude, fresh: isLive && now.timeIntervalSince(claude!.updated) < 180, now: now) { [weak self] in
@@ -751,11 +853,11 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
             }
         }
         item.button?.title = ""
-        item.button?.image = barImage([seg("C", claude), seg("X", codex)])
+        item.button?.image = barImage([seg("C", claude, live.note == signInNote), seg("X", codex, codexLive.note == signInNote)])
 
         let f = DateFormatter(); f.dateFormat = "HH:mm"
-        // after a failure, back off: a signed-out agy shouldn't be launched every minute
-        if panels[agyGroups[0].1] != nil { agyLive.poll(every: agyLive.note.isEmpty ? 60 : 600) { [weak self] in self?.lastRefresh = .distantPast } }
+        // after a failure, back off: a broken agy shouldn't be launched every minute (a signed-out one answers in a second, so it keeps its pace)
+        if panels[agyGroups[0].1] != nil { agyLive.poll(every: agyLive.note.isEmpty || agyLive.note == signInNote ? every : 600) { [weak self] in self?.lastRefresh = .distantPast } }
         var shown: [(name: String, u: Usage?, source: String, onLive: Bool, note: String)] = [
             ("Claude", claude, isLive ? "live" : "CLI", isLive, live.note),
             ("Codex", codex, isCodexLive ? "live" : "sessions", isCodexLive, codexLive.note),
@@ -768,10 +870,15 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
             p.head.text = title(name, plan: name == "Claude" ? claudePlan : name == "Codex" ? (codexLive.latest?.plan ?? u?.plan) : nil) // agy exposes no plan
             p.five.set(u?.fiveHour, now: now)
             p.week.set(u?.weekly, now: now)
-            var info = u.map { "\(source) · updated \(f.string(from: $0.updated))" } ?? "no data yet"
-            if !onLive && !note.isEmpty { info += " · live: \(note)" }
-            if let pr = primers.first(where: { $0.name == (name == agyGroups[0].1 ? "Gemini" : name) }), pr.enabled { info += " · " + pr.status() }
-            p.info.text = info
+            let needsLogin = note == signInNote
+            let pr = primers.first { $0.name == (name == agyGroups[0].1 ? "Gemini" : name) && $0.enabled }
+            p.info.text = infoText(source: source, updated: u.map { f.string(from: $0.updated) }, note: note, onLive: onLive, primer: pr?.status())
+            p.info.warn = needsLogin
+            loginItems[tool(name)]?.isHidden = !needsLogin
+            if !needsLogin { loginAlerted.remove(tool(name)) }
+            else if loginAlerted.insert(tool(name)).inserted, let l = logins.first(where: { $0.tool == tool(name) }) {
+                notify("Tokenly", "\(l.title.dropLast()) needed — open the Tokenly menu")   // once per sign-out
+            }
         }
     }
 }
@@ -829,6 +936,20 @@ if let i = CommandLine.arguments.firstIndex(of: "--screenshots"), i + 1 < Comman
             panel.addSubview(v)
         }
         panel.appearance = look; save(panel, "dropdown-\(mode).png")
+        // "sign in needed" state: menu-bar strip + one panel with the warning and the button
+        let lost = barImage([BarSeg(tag: "C", percent: nil, weekly: nil, text: barText(nil, needsLogin: true, now: now), stale: true, warn: true), seg("X", codex)])
+        let bar = Backdrop(NSRect(x: 0, y: 0, width: lost.size.width + 28, height: 30), fill: NSColor(white: dark ? 0.13 : 0.88, alpha: 1), radius: 7)
+        let lv = NSImageView(image: lost); lv.frame = NSRect(x: 14, y: 4, width: lost.size.width, height: 22); bar.addSubview(lv)
+        let warnRow = TextRow(infoText(source: "live", updated: nil, note: signInNote, primer: nil)); warnRow.warn = true
+        let button = NSTextField(labelWithString: logins[0].title); button.font = .menuFont(ofSize: 13); button.frame = NSRect(x: 14, y: 0, width: 292, height: 22)
+        let five = MeterRow(label: "5h", base: color5h), week = MeterRow(label: "Week", base: colorWeek)
+        five.set(nil, now: now); week.set(nil, now: now)
+        let card = Backdrop(NSRect(x: 0, y: 40, width: 320, height: 122), fill: NSColor(white: dark ? 0.17 : 0.96, alpha: 1), radius: 12)
+        var cy: CGFloat = 8
+        for v in [TextRow("Claude", bold: true), five, week, warnRow, button] as [NSView] { v.frame.origin.y = cy; cy += v.frame.height + (v === warnRow ? 4 : 0); card.addSubview(v) }
+        let both = Backdrop(NSRect(x: 0, y: 0, width: 320, height: 162), fill: .clear)
+        both.addSubview(bar); both.addSubview(card)
+        both.appearance = look; save(both, "signin-\(mode).png")
     }
     exit(0)
 }

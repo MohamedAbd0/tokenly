@@ -53,7 +53,7 @@ It does not raise your limits, and the weekly limit still applies; it only moves
 |---|---|
 | Auto-start Claude window | `claude -p ok --model haiku --no-session-persistence --tools "" …` |
 | Auto-start Codex window | `codex exec … ok` |
-| Auto-start Gemini window | `agy -p ok --model gemini-3.8-flash-low --mode plan …` |
+| Auto-start Gemini window | `agy -p ok --mode plan --model <cheapest "-low" model> …` |
 
 **Safety rules**
 
@@ -68,7 +68,7 @@ It does not raise your limits, and the weekly limit still applies; it only moves
 - It keeps starting windows while you are away, so those small messages count toward your weekly limit too.
 - Each message uses a small slice of your quota (a Codex message is roughly 12k tokens because of its system prompt).
 - Codex messages are saved in `~/.codex/sessions`, and each Gemini message adds a conversation to Antigravity's history.
-- Gemini auto-start is new: a successful start hasn't been verified yet.
+- Gemini auto-start only runs when Antigravity reports a 5-hour window for your plan; with a weekly-only limit there is nothing to start. A successful Gemini start hasn't been verified yet.
 
 ## Install
 
@@ -106,7 +106,14 @@ printf '%s' "$input" | jq -ce 'select(.rate_limits != null) | {ts: (now|floor), 
 
 The dropdown shows which source is in use (`live`, `CLI` or `sessions`) and the reason if the live source fails.
 
-**Claude shows "—"?** Tokenly uses the login of the Claude Code **CLI / VS Code extension**. The Claude desktop app keeps its own login, which Tokenly can't use. If the dropdown says `live: Claude Code CLI not signed in`, sign in once with `claude auth login`.
+**Sign in needed?** When a CLI has no login, the menu bar shows `login` instead of a percentage, and the dropdown shows a warning and a **Sign in to …** button that opens the CLI's own login command in Terminal. For Claude, Tokenly uses the login of the Claude Code **CLI / VS Code extension**; the Claude desktop app keeps its own login, which Tokenly can't use.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/signin-dark.png">
+    <img src="docs/signin-light.png" width="320" alt="Menu bar showing login in orange, and the dropdown with a sign-in warning and a Sign in button">
+  </picture>
+</p>
 
 ## Privacy and safety
 
