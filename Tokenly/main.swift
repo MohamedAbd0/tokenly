@@ -3,8 +3,8 @@ import UserNotifications
 
 // MARK: - Model + parsers
 
-struct Window { let percent: Double; let resetsAt: Date }
-struct Usage { let fiveHour: Window?; let weekly: Window?; let updated: Date; var plan: String? = nil }
+struct Window: Codable { let percent: Double; let resetsAt: Date }
+struct Usage: Codable { let fiveHour: Window?; let weekly: Window?; let updated: Date; var plan: String? = nil }
 
 private func window(_ any: Any?, pct: String) -> Window? {
     guard let o = any as? [String: Any],
@@ -107,6 +107,8 @@ func infoText(source: String, updated: String?, note: String, onLive: Bool = fal
 }
 
 /// (CLI, button title, its own login command). The button runs the command in Terminal; the sign-in itself is the user's.
+/// One missed poll stays quiet; once the numbers shown are over 3 minutes old the row says why live failed.
+func stillCurrent(_ u: Usage?, onLive: Bool, now: Date) -> Bool { onLive && u.map { now.timeIntervalSince($0.updated) < 180 } == true }
 let logins: [(tool: String, title: String, args: [String])] = [
     ("claude", "Sign in to Claude Code…", ["auth", "login"]),
     ("codex", "Sign in to Codex…", ["login"]),
@@ -384,6 +386,7 @@ class LiveSource<Value> {
     private var busy = false, last = Date.distantPast        // main only
     private(set) var latest: Value?, note = ""                // main only
     func expedite() { last = .distantPast }                   // poll again on the next tick
+    init(restored: Value? = nil) { latest = restored }       // a reading kept from the last run, shown until the first answer
 
     func fetch() -> (Value?, String) { (nil, "") }
     func poll(every: TimeInterval = 60, done: @escaping () -> Void) {
@@ -418,8 +421,14 @@ final class CodexLive: LiveSource<Usage> {
     }
 }
 
+/// A rate-limited endpoint stays limited if we keep asking, so wait before the next try.
+// ponytail: fixed 5 min; use the server's Retry-After (already shown in the note) if this proves too short or too long
+func claudePollEvery(note: String, normal: TimeInterval) -> TimeInterval { note.hasPrefix("HTTP 429") ? max(normal, 300) : normal }
+
 final class ClaudeLive: LiveSource<Usage> {
+    private static let savedKey = "lastClaudeLive"   // the last live reading, so a restart doesn't blank the numbers
     private var token: String?, expires = Date.distantPast   // fetch queue only
+    init() { super.init(restored: UserDefaults.standard.data(forKey: Self.savedKey).flatMap { try? JSONDecoder().decode(Usage.self, from: $0) }) }
     override func fetch() -> (Usage?, String) {
         var note = "", usage: Usage?
         if self.token == nil || self.expires < Date() {
@@ -435,10 +444,14 @@ final class ClaudeLive: LiveSource<Usage> {
             URLSession.shared.dataTask(with: req) { data, resp, err in
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if code == 200, let d = data { usage = parseClaudeAPI(d, now: Date()); if usage == nil { note = "unexpected reply" } }
-                else { note = err != nil ? "offline" : "HTTP \(code)"; if code == 401 || code == 403 { self.token = nil } }
+                else {
+                    note = err != nil ? "offline" : "HTTP \(code)"; if code == 401 || code == 403 { self.token = nil }
+                    if code == 429, let wait = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After") { note += ", retry after \(wait.prefix(30))" }
+                }
                 sem.signal()
             }.resume()
             sem.wait()
+            if let u = usage, let d = try? JSONEncoder().encode(u) { UserDefaults.standard.set(d, forKey: Self.savedKey) }
         } else if note.isEmpty { note = "CLI login expired" }
         return (usage, note)
     }
@@ -674,6 +687,15 @@ func selftest() {
     check(cheapestAgyModel("Fetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n") == "gemini-4-hydrogen-low", "agy: cheapest model from the list")
     check(cheapestAgyModel("Error: please sign in") == nil, "agy: no model list -> CLI default")
 
+    // Claude: a rate limit means wait, and the last live reading survives a restart
+    check(claudePollEvery(note: "HTTP 429", normal: 60) == 300 && claudePollEvery(note: "HTTP 429, retry after 30", normal: 15) == 300, "claude: wait 5 min after a rate limit")
+    check(claudePollEvery(note: "", normal: 60) == 60 && claudePollEvery(note: "HTTP 500", normal: 15) == 15, "claude: normal pace otherwise")
+    let kept = (try? JSONEncoder().encode(a)).flatMap { try? JSONDecoder().decode(Usage.self, from: $0) }
+    check(kept != nil && kept?.fiveHour?.percent == a?.fiveHour?.percent && kept?.weekly?.resetsAt == a?.weekly?.resetsAt && kept?.updated == a?.updated, "claude: a saved reading reads back the same")
+
+    check(stillCurrent(a, onLive: true, now: now) && !stillCurrent(a, onLive: true, now: now.addingTimeInterval(200)), "info row: numbers older than 3 min say why live failed")
+    check(!stillCurrent(a, onLive: false, now: now) && !stillCurrent(nil, onLive: true, now: now), "info row: fallback or no data is never current")
+
     // alerts
     check(nextAlert(percent: 70, fired: []) == nil, "alert: below 80")
     check(nextAlert(percent: 85, fired: []) == 80, "alert: 85 -> 80")
@@ -814,7 +836,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         lastRefresh = now
         footer.text = "Refreshed 0s ago"
         let every: TimeInterval = now < hurryUntil ? 15 : 60   // faster right after a Sign in click
-        live.poll(every: every) { [weak self] in self?.lastRefresh = .distantPast } // new data -> refresh on next tick
+        live.poll(every: claudePollEvery(note: live.note, normal: every)) { [weak self] in self?.lastRefresh = .distantPast } // new data -> refresh on next tick
         let fromFile = (try? Data(contentsOf: home.appendingPathComponent(".claude/.usage.json"))).flatMap(parseClaude)
         let claude = [live.latest, fromFile].compactMap { $0 }.max { $0.updated < $1.updated } // freshest source wins
         let isLive = claude != nil && claude?.updated == live.latest?.updated
@@ -872,7 +894,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
             p.week.set(u?.weekly, now: now)
             let needsLogin = note == signInNote
             let pr = primers.first { $0.name == (name == agyGroups[0].1 ? "Gemini" : name) && $0.enabled }
-            p.info.text = infoText(source: source, updated: u.map { f.string(from: $0.updated) }, note: note, onLive: onLive, primer: pr?.status())
+            p.info.text = infoText(source: source, updated: u.map { f.string(from: $0.updated) }, note: note, onLive: stillCurrent(u, onLive: onLive, now: now), primer: pr?.status())
             p.info.warn = needsLogin
             loginItems[tool(name)]?.isHidden = !needsLogin
             if !needsLogin { loginAlerted.remove(tool(name)) }
@@ -955,7 +977,9 @@ if let i = CommandLine.arguments.firstIndex(of: "--screenshots"), i + 1 < Comman
 }
 if CommandLine.arguments.contains("--print") { // debug: show what the app would display
     let h = FileManager.default.homeDirectoryForCurrentUser, now = Date()
-    let (liveC, noteC) = ClaudeLive().fetch()
+    let claudeLive = ClaudeLive()
+    if let k = claudeLive.latest { print("Claude kept reading: \(label(k, now: now)), \(Int(now.timeIntervalSince(k.updated)))s old (shown after a restart until live answers)") }
+    let (liveC, noteC) = claudeLive.fetch()
     let c = liveC ?? (try? Data(contentsOf: h.appendingPathComponent(".claude/.usage.json"))).flatMap(parseClaude)
     print("Claude source: \(liveC != nil ? "live" : "CLI file (live: \(noteC))")")
     let (liveX, note) = readCodexLive()

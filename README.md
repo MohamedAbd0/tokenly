@@ -22,6 +22,7 @@ Green is the 5-hour window, purple the weekly one (red from 90 %).
 - Antigravity's two quota groups (Gemini, Claude/GPT) are in the dropdown only, if `agy` is installed.
 - Click it for a detail list: percentage and time until reset for each window.
 - Refreshes every 5 seconds. Data older than an hour is dimmed.
+- Claude's last live reading is kept across restarts. If the usage endpoint rate-limits Tokenly (HTTP 429), it waits 5 minutes before asking again.
 - Notifications at **80 %** and **95 %** for the 5h and the weekly window, and when a window resets.
 - The subscription plan is shown next to Claude and Codex (from `claude auth status` and the Codex limits reply). Antigravity doesn't expose its plan.
 - Optional [**auto-start**](#-auto-start-your-next-5-hour-window-starts-without-you) of the next 5h window (off by default).
