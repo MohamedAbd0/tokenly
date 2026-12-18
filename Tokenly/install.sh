@@ -18,4 +18,4 @@ cat > "$plist" <<PL
 </dict></plist>
 PL
 launchctl bootstrap "gui/$(id -u)" "$plist"
-echo "installed: $dest (starts at login; remove with: launchctl bootout gui/$(id -u)/local.tokenly && rm $plist)"
+echo "installed: $dest (starts at login). To remove it, see Uninstall in the README."

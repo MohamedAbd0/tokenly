@@ -2,6 +2,8 @@
 # Builds Tokenly.app next to this script's parent folder.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# /usr/bin/swiftc exists even without the tools (it's a shim), so ask xcode-select instead.
+xcode-select -p >/dev/null 2>&1 || { echo "Tokenly needs the Xcode command line tools. Run: xcode-select --install — then run this again." >&2; exit 1; }
 app=Tokenly.app
 rm -rf "$app"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Tokenly/icon/AppIcon.icns "$app/Contents/Resources/"

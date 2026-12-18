@@ -80,13 +80,21 @@ cd tokenly
 bash Tokenly/install.sh
 ```
 
-This builds the app, copies it to `~/Applications/Tokenly.app` and starts it at every login (a LaunchAgent). Re-run it to update.
+This builds the app, copies it to `~/Applications/Tokenly.app` and starts it at every login (a LaunchAgent).
 
-Uninstall:
+Update:
+
+```bash
+git pull
+bash Tokenly/install.sh
+```
+
+Uninstall (the last line removes your saved settings):
 
 ```bash
 launchctl bootout gui/$(id -u)/local.tokenly
 rm -rf ~/Applications/Tokenly.app ~/Library/LaunchAgents/local.tokenly.plist
+defaults delete local.tokenly
 ```
 
 ## Where the numbers come from
