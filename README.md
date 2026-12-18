@@ -60,7 +60,7 @@ It does not raise your limits, and the weekly limit still applies; it only moves
 
 - Sends only when live data shows the 5h window is over.
 - Skips while the weekly limit is used up.
-- Never sends again within 5 hours of a successful start; a failure is retried no sooner than 10 minutes later.
+- Never sends again within 4 hours of a successful start (a window can't end sooner); a failure is retried no sooner than 10 minutes later.
 - You get a silent notification on success and an audible one on failure.
 
 **Good to know**

@@ -239,7 +239,9 @@ func parseClaudeAPI(_ data: Data, now: Date) -> Usage? {
         return Window(percent: u, resetsAt: date)
     }
     let f = w("five_hour"), wk = w("seven_day")
-    return f == nil && wk == nil ? nil : Usage(fiveHour: f, weekly: wk, updated: now)
+    if f == nil && wk == nil { return nil }
+    // Between windows Claude reports no 5h window until the next message: it hasn't started, so report it as over (0%), like Codex.
+    return Usage(fiveHour: f ?? Window(percent: 0, resetsAt: now.addingTimeInterval(-1)), weekly: wk, updated: now)
 }
 
 /// `codex app-server` account/rateLimits/read reply. An unused 5h window slides (reset = now + 5h): it hasn't started, so report it as over.
@@ -460,14 +462,15 @@ final class ClaudeLive: LiveSource<Usage> {
 // MARK: - Auto-start: begin a new 5h window by sending one tiny message through the official CLI
 
 /// Prime only when we positively know the 5h window is over: data present + fresh, window gone or past its reset,
-/// not within 5h of our last successful prime (that window cannot have ended), not within 10 min of the last attempt.
+/// not within 4h of our last successful prime (that window cannot have ended), not within 10 min of the last attempt.
 /// `needsFive`: for a source that always lists its windows (agy), a missing 5h window means the account has none to start.
 func shouldPrime(enabled: Bool, usage: Usage?, fresh: Bool, now: Date, lastSuccess: Date, lastAttempt: Date, running: Bool, needsFive: Bool = false) -> Bool {
     guard enabled, !running, fresh, let u = usage else { return false }
     if needsFive && u.fiveHour == nil { return false }
     if let w = u.fiveHour, w.resetsAt >= now { return false }
     if let w = u.weekly, w.percent >= 100, w.resetsAt >= now { return false } // the message would only fail
-    return now.timeIntervalSince(lastSuccess) >= 5 * 3600 && now.timeIntervalSince(lastAttempt) >= 600
+    // 4h, not 5h: Claude's window starts on the hour, so it can end up to an hour before "5h after our message". No window ends sooner than 4h.
+    return now.timeIntervalSince(lastSuccess) >= 4 * 3600 && now.timeIntervalSince(lastAttempt) >= 600
 }
 
 func findBinary(_ name: String) -> URL? {
@@ -609,6 +612,9 @@ func selftest() {
     check(api?.fiveHour?.percent == 37.0 && api?.weekly?.percent == 12, "api percents")
     check(abs((api?.weekly?.resetsAt.timeIntervalSince(api!.fiveHour!.resetsAt) ?? 0) - 432000) < 1, "api reset dates parse (fractional + plain)")
     check(parseClaudeAPI(#"{"five_hour":null,"seven_day":null}"#.data(using: .utf8)!, now: now) == nil, "api all null -> nil")
+    // between windows Claude reports no 5h window at all: that is "not started" (0%), not missing data
+    let between = parseClaudeAPI(#"{"five_hour":null,"seven_day":{"utilization":66,"resets_at":"2026-11-30T10:00:00Z"}}"#.data(using: .utf8)!, now: now)
+    check(between?.fiveHour.map { $0.percent == 0 && $0.resetsAt < now } == true && label(between, now: now) == "0%", "api: no 5h window -> 0%, over")
 
     let idle = Usage(fiveHour: Window(percent: 50, resetsAt: now.addingTimeInterval(-60)), weekly: nil, updated: now)
     let busy = Usage(fiveHour: Window(percent: 50, resetsAt: now.addingTimeInterval(600)), weekly: nil, updated: now)
@@ -625,7 +631,9 @@ func selftest() {
     check(!sp(idle, fresh: false), "no prime: stale data")
     check(!sp(idle, run: true), "no prime: already running")
     check(!sp(idle, ok: now.addingTimeInterval(-3600)), "no prime: primed 1h ago")
-    check(sp(idle, ok: now.addingTimeInterval(-5 * 3600 - 1)), "prime: primed 5h+ ago")
+    // Claude's window starts on the hour, so it can end up to an hour before "5h after the start message"
+    check(sp(idle, ok: now.addingTimeInterval(-4 * 3600 - 480)), "prime: started 4h08 ago and the window is over")
+    check(!sp(idle, ok: now.addingTimeInterval(-4 * 3600 + 60)), "no prime: started under 4h ago")
     check(!sp(idle, att: now.addingTimeInterval(-300)), "no prime: attempt 5 min ago")
     check(sp(idle, att: now.addingTimeInterval(-601)), "prime: attempt 10+ min ago")
 
