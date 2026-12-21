@@ -58,7 +58,7 @@ It does not raise your limits, and the weekly limit still applies; it only moves
 
 **Safety rules**
 
-- Sends only when live data shows the 5h window is over.
+- Sends only when live data shows the 5h window is over. One exception: if Claude Code's saved login has expired (for example after a long sleep), no live data can come back until Claude Code runs, so the message is sent to renew it.
 - Skips while the weekly limit is used up.
 - Never sends again within 4 hours of a successful start (a window can't end sooner); a failure is retried no sooner than 10 minutes later.
 - You get a silent notification on success and an audible one on failure.

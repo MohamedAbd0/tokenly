@@ -427,6 +427,9 @@ final class CodexLive: LiveSource<Usage> {
 // ponytail: fixed 5 min; use the server's Retry-After (already shown in the note) if this proves too short or too long
 func claudePollEvery(note: String, normal: TimeInterval) -> TimeInterval { note.hasPrefix("HTTP 429") ? max(normal, 300) : normal }
 
+/// Claude Code renews its saved login only when it runs; Tokenly never renews it itself.
+let loginExpiredNote = "CLI login expired"
+
 final class ClaudeLive: LiveSource<Usage> {
     private static let savedKey = "lastClaudeLive"   // the last live reading, so a restart doesn't blank the numbers
     private var token: String?, expires = Date.distantPast   // fetch queue only
@@ -454,7 +457,7 @@ final class ClaudeLive: LiveSource<Usage> {
             }.resume()
             sem.wait()
             if let u = usage, let d = try? JSONEncoder().encode(u) { UserDefaults.standard.set(d, forKey: Self.savedKey) }
-        } else if note.isEmpty { note = "CLI login expired" }
+        } else if note.isEmpty { note = loginExpiredNote }
         return (usage, note)
     }
 }
@@ -464,13 +467,17 @@ final class ClaudeLive: LiveSource<Usage> {
 /// Prime only when we positively know the 5h window is over: data present + fresh, window gone or past its reset,
 /// not within 4h of our last successful prime (that window cannot have ended), not within 10 min of the last attempt.
 /// `needsFive`: for a source that always lists its windows (agy), a missing 5h window means the account has none to start.
-func shouldPrime(enabled: Bool, usage: Usage?, fresh: Bool, now: Date, lastSuccess: Date, lastAttempt: Date, running: Bool, needsFive: Bool = false) -> Bool {
-    guard enabled, !running, fresh, let u = usage else { return false }
+/// `loginExpired`: the CLI's saved login ran out (e.g. after a long sleep), so no live data can come back until the CLI runs;
+/// the message renews it. Sent without knowing the window, under the same spacing.
+func shouldPrime(enabled: Bool, usage: Usage?, fresh: Bool, now: Date, lastSuccess: Date, lastAttempt: Date, running: Bool, needsFive: Bool = false, loginExpired: Bool = false) -> Bool {
+    // 4h, not 5h: Claude's window starts on the hour, so it can end up to an hour before "5h after our message". No window ends sooner than 4h.
+    guard enabled, !running, now.timeIntervalSince(lastSuccess) >= 4 * 3600, now.timeIntervalSince(lastAttempt) >= 600 else { return false }
+    if loginExpired { return true }
+    guard fresh, let u = usage else { return false }
     if needsFive && u.fiveHour == nil { return false }
     if let w = u.fiveHour, w.resetsAt >= now { return false }
     if let w = u.weekly, w.percent >= 100, w.resetsAt >= now { return false } // the message would only fail
-    // 4h, not 5h: Claude's window starts on the hour, so it can end up to an hour before "5h after our message". No window ends sooner than 4h.
-    return now.timeIntervalSince(lastSuccess) >= 4 * 3600 && now.timeIntervalSince(lastAttempt) >= 600
+    return true
 }
 
 func findBinary(_ name: String) -> URL? {
@@ -520,8 +527,8 @@ final class Primer {
     }
     var lastSuccess: Date { Date(timeIntervalSince1970: UserDefaults.standard.double(forKey: "primed" + name)) } // persisted: survives restarts
 
-    func maybe(usage: Usage?, fresh: Bool, now: Date, done: @escaping () -> Void) {
-        guard shouldPrime(enabled: enabled, usage: usage, fresh: fresh, now: now, lastSuccess: lastSuccess, lastAttempt: lastAttempt, running: running, needsFive: needsFive) else { return }
+    func maybe(usage: Usage?, fresh: Bool, now: Date, loginExpired: Bool = false, done: @escaping () -> Void) {
+        guard shouldPrime(enabled: enabled, usage: usage, fresh: fresh, now: now, lastSuccess: lastSuccess, lastAttempt: lastAttempt, running: running, needsFive: needsFive, loginExpired: loginExpired) else { return }
         running = true; lastAttempt = now
         DispatchQueue.global().async {
             let err = runCLI(self.tool, self.args + self.extraArgs())
@@ -636,6 +643,12 @@ func selftest() {
     check(!sp(idle, ok: now.addingTimeInterval(-4 * 3600 + 60)), "no prime: started under 4h ago")
     check(!sp(idle, att: now.addingTimeInterval(-300)), "no prime: attempt 5 min ago")
     check(sp(idle, att: now.addingTimeInterval(-601)), "prime: attempt 10+ min ago")
+    // an expired CLI login means no live data can come back; the message renews it, so send without knowing the window
+    func ex(_ u: Usage?, en: Bool = true, ok: Date = long, att: Date = long) -> Bool {
+        shouldPrime(enabled: en, usage: u, fresh: false, now: now, lastSuccess: ok, lastAttempt: att, running: false, loginExpired: true)
+    }
+    check(ex(nil) && ex(busy), "prime: login expired, window unknown")
+    check(!ex(nil, en: false) && !ex(nil, ok: now.addingTimeInterval(-3600)) && !ex(nil, att: now.addingTimeInterval(-300)), "no prime: login expired but off / started 1h ago / tried 5 min ago")
 
     let rpc = parseCodexLive(#"{"id":1,"result":{"rateLimits":{"primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1795015000},"secondary":{"usedPercent":20,"windowDurationMins":10080,"resetsAt":1795500000}}}}"#.data(using: .utf8)!, now: now)
     check(rpc?.fiveHour?.percent == 100 && rpc?.weekly?.percent == 20, "codex live percents")
@@ -862,7 +875,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
             return BarSeg(tag: tag, percent: p(u?.fiveHour), weekly: p(u?.weekly), text: barText(u, needsLogin: needsLogin, now: now), stale: stale, warn: needsLogin)
         }
         let soon: () -> Void = { [weak self] in self?.lastRefresh = .distantPast }
-        primers[0].maybe(usage: claude, fresh: isLive && now.timeIntervalSince(claude!.updated) < 180, now: now) { [weak self] in
+        primers[0].maybe(usage: claude, fresh: isLive && now.timeIntervalSince(claude!.updated) < 180, now: now, loginExpired: live.note == loginExpiredNote) { [weak self] in
             self?.live.expedite(); soon()
         }
         primers[1].maybe(usage: codex, fresh: isCodexLive && now.timeIntervalSince(codex!.updated) < 180, now: now) { [weak self] in
