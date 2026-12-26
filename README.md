@@ -33,6 +33,8 @@ Green is the 5-hour window, purple the weekly one (red from 90 %).
 
 A 5-hour window only starts counting when you send a message. Auto-start sends one tiny message as soon as the old window is over, so the next reset arrives sooner.
 
+<p align="center"><a href="https://github.com/MohamedAbd0/tokenly/blob/main/docs/autostart.mp4"><img src="docs/autostart-video.png" width="720" alt="Play the video: the same day with and without auto-start. Without it the window resets at 22:00, with it at 19:00."></a><br><sub>▶ Watch the video (37 s, with sound)</sub></p>
+
 ### The benefit
 
 Your window ended at 14:00 and you come back at 17:00:
